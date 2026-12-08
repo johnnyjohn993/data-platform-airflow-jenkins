@@ -18,6 +18,7 @@ full rebuild) targeting separate dev and prod Airflow environments.
 - [CI/CD with Jenkins](#cicd-with-jenkins)
 - [Two-Speed Deployment](#two-speed-deployment)
 - [How `dev` and `main` Work](#how-dev-and-main-work)
+- [Running Jenkins Locally](#running-jenkins-locally)
 - [Running Locally](#running-locally)
 - [Governance Rules](#governance-rules)
 
@@ -293,6 +294,54 @@ everything first**:
 Typical flow: push to `dev` → CI passes → auto-deploy to Dev Airflow (:8081)
 → verify the DAG there → open a PR `dev` → `main` → merge → CI passes on
 `main` → Jenkins asks for approval → approve → deploy to Prod (:8080).
+
+---
+
+## Running Jenkins Locally
+
+This repo ships the `Jenkinsfile`; the Jenkins server itself runs as a local
+Docker container on your machine.
+
+### Ports used in this project
+
+| Service | URL | Notes |
+| --- | --- | --- |
+| Jenkins UI | http://localhost:8088 | Local Jenkins server (container `jenkins`) |
+| Dev Airflow | http://localhost:8081 | Deployed by the pipeline on `dev` (`admin`/`admin`) |
+| Prod Airflow | http://localhost:8080 | Deployed by the pipeline on `main`, manual approval gate |
+
+### Local Jenkins setup
+
+| Piece | Value |
+| --- | --- |
+| Image | `jenkins-with-docker` (Jenkins LTS + Docker CLI + git) |
+| Container | `jenkins` (the previous container is kept stopped as `jenkins-previous`) |
+| State volume | `jenkins_home` (config, jobs, build history) |
+| Job | `data-platform-airflow` (display name **Data Platform Airflow**) |
+| Branches tracked | `dev` and `main` of this repo, via a local `file://` remote |
+| Branch indexing | every 60 seconds (periodic folder trigger) |
+
+The Docker socket is mounted into the container so the pipeline can build
+images and start Airflow containers on the host daemon, and this repository
+is mounted read-only at its host path so Jenkins can clone it. Because the
+remote is a local directory, the container runs with
+`-Dhudson.plugins.git.GitSCM.ALLOW_LOCAL_CHECKOUT=true` (Jenkins blocks
+local `file://` checkouts by default).
+
+### Start / stop
+
+```bash
+docker start jenkins     # then open http://localhost:8088
+docker stop jenkins
+```
+
+Log in with your Jenkins user (the accounts created during initial setup:
+`admin` / `johnjayme993`). Then open **Data Platform Airflow** → a branch
+(`dev` / `main`) → **Build History** → the build → **Stage View** to watch
+each stage execute live.
+
+After pushing commits, either wait up to a minute for the next branch
+indexing or click **Scan Repository Now** on the job.
 
 ---
 
