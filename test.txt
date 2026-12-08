@@ -1,0 +1,499 @@
+data-platform-airflow/
+├── config/
+│   ├── dev.env
+│   └── prod.env
+├── dags/
+│   └── finance/
+│       └── daily_revenue_dag.py
+├── include/
+│   ├── sql/
+│   │   └── aggregate_revenue.sql
+│   └── utils/
+│       └── transforms.py
+├── plugins/
+│   └── custom_operators/
+│       └── row_count_operator.py
+├── tests/
+│   ├── dag_integrity/
+│   │   └── test_dag_integrity.py
+│   ├── integration/
+│   │   └── test_dag_dry_run.py
+│   └── unit/
+│       └── test_transforms_and_operators.py
+├── .gitignore
+├── Dockerfile
+├── Jenkinsfile
+└── requirements.txt
+```[cite: 1]
+
+---
+
+### `.gitignore`
+
+```gitignore
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.db
+*.sqlite3
+logs/
+.env
+```[cite: 2]
+
+---
+
+### `requirements.txt`
+
+```text
+pytest==8.3.3
+ruff==0.7.3
+```[cite: 2]
+
+---
+
+### `Dockerfile`
+
+```dockerfile
+FROM apache/airflow:2.10.4-python3.11
+
+ENV PYTHONPATH="/opt/airflow:/opt/airflow/plugins" \
+    AIRFLOW__CORE__LOAD_EXAMPLES="False" \
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN="sqlite:////opt/airflow/data/airflow.db"
+
+USER root
+
+RUN mkdir -p /opt/airflow/data && chown -R airflow:0 /opt/airflow/data
+
+COPY requirements.txt /requirements.txt
+RUN pip install --no-cache-dir -r /requirements.txt
+
+COPY --chown=airflow:0 dags /opt/airflow/dags
+COPY --chown=airflow:0 include /opt/airflow/include
+COPY --chown=airflow:0 plugins /opt/airflow/plugins
+COPY --chown=airflow:0 tests /opt/airflow/tests
+
+USER airflow
+```[cite: 2, 3, 4]
+
+---
+
+### `config/dev.env`
+
+```dotenv
+APP_ENV=dev
+AIRFLOW_VAR_TARGET_SCHEMA=analytics_dev
+AIRFLOW_VAR_MIN_EXPECTED_ROWS=1
+```[cite: 3, 4]
+
+---
+
+### `config/prod.env`
+
+```dotenv
+APP_ENV=prod
+AIRFLOW_VAR_TARGET_SCHEMA=analytics_prod
+AIRFLOW_VAR_MIN_EXPECTED_ROWS=2
+```[cite: 4]
+
+---
+
+### `include/utils/transforms.py`
+
+```python
+def clean_and_calculate_net(records: list[dict], tax_rate: float = 0.12) -> list[dict]:
+    """Filter invalid orders and calculate post-tax net revenue."""
+    if not 0 <= tax_rate < 1:
+        raise ValueError("tax_rate must be between 0 and 1")
+
+    cleaned: list[dict] = []
+    for row in records:
+        gross = row.get("gross_amount", 0)
+        order_date = row.get("order_date")
+        if gross is not None and gross > 0 and order_date:
+            cleaned.append(
+                {
+                    "order_id": row["order_id"],
+                    "order_date": order_date,
+                    "net_amount": round(gross * (1 - tax_rate), 2),
+                }
+            )
+    return cleaned
+```[cite: 5]
+
+---
+
+### `include/sql/aggregate_revenue.sql`
+
+```sql
+CREATE TABLE IF NOT EXISTS {target_schema}_daily_revenue (
+    order_date TEXT PRIMARY KEY,
+    total_net_revenue REAL NOT NULL,
+    order_count INTEGER NOT NULL
+);
+
+INSERT OR REPLACE INTO {target_schema}_daily_revenue (
+    order_date,
+    total_net_revenue,
+    order_count
+)
+SELECT
+    order_date,
+    ROUND(SUM(net_amount), 2) AS total_net_revenue,
+    COUNT(order_id) AS order_count
+FROM {target_schema}_raw_orders
+GROUP BY order_date;
+```[cite: 5, 6]
+
+---
+
+### `plugins/custom_operators/row_count_operator.py`
+
+```python
+import sqlite3
+
+from airflow.models.baseoperator import BaseOperator
+
+
+class RowCountCheckOperator(BaseOperator):
+    """Fails the task if the target SQLite warehouse table has fewer than min_rows."""
+
+    template_fields = ("db_path", "table_name")
+
+    def __init__(self, db_path: str, table_name: str, min_rows: int = 1, **kwargs):
+        super().__init__(**kwargs)
+        self.db_path = db_path
+        self.table_name = table_name
+        self.min_rows = int(min_rows)
+
+    def execute(self, context):
+        with sqlite3.connect(self.db_path) as conn:
+            cursor = conn.execute(f"SELECT COUNT(*) FROM {self.table_name}")
+            row_count = cursor.fetchone()[0]
+
+        self.log.info(
+            "Table %s contains %s rows (minimum: %s)",
+            self.table_name,
+            row_count,
+            self.min_rows,
+        )
+        if row_count < self.min_rows:
+            raise ValueError(
+                f"Data quality check failed: {self.table_name} has {row_count} rows, "
+                f"expected at least {self.min_rows}."
+            )
+        return row_count
+```[cite: 6, 7]
+
+---
+
+### `dags/finance/daily_revenue_dag.py`
+
+```python
+import os
+import sqlite3
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from airflow.decorators import dag, task
+from custom_operators.row_count_operator import RowCountCheckOperator
+from include.utils.transforms import clean_and_calculate_net
+
+TARGET_SCHEMA = os.getenv("AIRFLOW_VAR_TARGET_SCHEMA", "analytics_dev")
+MIN_ROWS = int(os.getenv("AIRFLOW_VAR_MIN_EXPECTED_ROWS", "1"))
+WAREHOUSE_DB = f"/tmp/{TARGET_SCHEMA}_warehouse.db"
+SQL_PATH = (
+    Path(__file__).resolve().parents[2] / "include" / "sql" / "aggregate_revenue.sql"
+)
+
+default_args = {
+    "owner": "finance-data-eng",
+    "retries": 2,
+    "retry_delay": timedelta(minutes=5),
+}
+
+
+@dag(
+    dag_id="daily_revenue_pipeline",
+    default_args=default_args,
+    start_date=datetime(2026, 1, 1),
+    schedule="@daily",
+    catchup=False,
+    tags=["finance", "revenue"],
+)
+def daily_revenue_pipeline():
+    @task
+    def extract_transform_load():
+        raw_orders = [
+            {"order_id": 101, "order_date": "2026-01-01", "gross_amount": 250.00},
+            {"order_id": 102, "order_date": "2026-01-01", "gross_amount": 150.00},
+            {"order_id": 103, "order_date": "2026-01-02", "gross_amount": -40.00},
+            {"order_id": 104, "order_date": "2026-01-02", "gross_amount": 500.00},
+        ]
+
+        cleaned_rows = clean_and_calculate_net(raw_orders, tax_rate=0.12)
+        sql_script = SQL_PATH.read_text().format(target_schema=TARGET_SCHEMA)
+
+        with sqlite3.connect(WAREHOUSE_DB) as conn:
+            conn.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS {TARGET_SCHEMA}_raw_orders (
+                    order_id INTEGER PRIMARY KEY,
+                    order_date TEXT,
+                    net_amount REAL
+                )
+                """
+            )
+            conn.executemany(
+                f"""
+                INSERT OR REPLACE INTO {TARGET_SCHEMA}_raw_orders (
+                    order_id, order_date, net_amount
+                )
+                VALUES (:order_id, :order_date, :net_amount)
+                """,
+                cleaned_rows,
+            )
+            conn.executescript(sql_script)
+
+    check_quality = RowCountCheckOperator(
+        task_id="verify_daily_revenue_rows",
+        db_path=WAREHOUSE_DB,
+        table_name=f"{TARGET_SCHEMA}_daily_revenue",
+        min_rows=MIN_ROWS,
+    )
+
+    extract_transform_load() >> check_quality
+
+
+daily_revenue_pipeline()
+```[cite: 8, 9]
+
+---
+
+### `tests/dag_integrity/test_dag_integrity.py`
+
+```python
+from airflow.models import DagBag
+
+
+def test_no_dag_import_errors():
+    dag_bag = DagBag(dag_folder="dags", include_examples=False)
+    assert len(dag_bag.import_errors) == 0, f"DAG import errors: {dag_bag.import_errors}"
+    assert len(dag_bag.dags) > 0, "No DAGs were discovered in dags/"
+
+
+def test_dag_governance_standards():
+    dag_bag = DagBag(dag_folder="dags", include_examples=False)
+    for dag_id, dag in dag_bag.dags.items():
+        owner = dag.default_args.get("owner", "")
+        retries = dag.default_args.get("retries", 0)
+        assert dag.catchup is False, f"{dag_id}: catchup must be False"
+        assert owner and owner.lower() != "airflow", (
+            f"{dag_id}: must set a non-default owner"
+        )
+        assert retries >= 1, f"{dag_id}: retries must be at least 1"
+        assert len(dag.tags) >= 1, (
+            f"{dag_id}: must include at least one classification tag"
+        )
+```[cite: 10]
+
+---
+
+### `tests/unit/test_transforms_and_operators.py`
+
+```python
+import sqlite3
+
+import pytest
+from custom_operators.row_count_operator import RowCountCheckOperator
+from include.utils.transforms import clean_and_calculate_net
+
+
+def test_clean_and_calculate_net_filters_invalid_rows():
+    sample = [
+        {"order_id": 1, "order_date": "2026-01-01", "gross_amount": 100.0},
+        {"order_id": 2, "order_date": "2026-01-01", "gross_amount": -25.0},
+        {"order_id": 3, "order_date": "", "gross_amount": 50.0},
+    ]
+    result = clean_and_calculate_net(sample, tax_rate=0.10)
+    assert result == [{"order_id": 1, "order_date": "2026-01-01", "net_amount": 90.0}]
+
+
+def test_row_count_operator_passes_and_fails(tmp_path):
+    db_file = str(tmp_path / "test.db")
+    with sqlite3.connect(db_file) as conn:
+        conn.execute("CREATE TABLE summary (id INTEGER)")
+        conn.execute("INSERT INTO summary VALUES (1)")
+
+    pass_op = RowCountCheckOperator(
+        task_id="pass_check",
+        db_path=db_file,
+        table_name="summary",
+        min_rows=1,
+    )
+    assert pass_op.execute(context={}) == 1
+
+    fail_op = RowCountCheckOperator(
+        task_id="fail_check",
+        db_path=db_file,
+        table_name="summary",
+        min_rows=2,
+    )
+    with pytest.raises(ValueError, match="Data quality check failed"):
+        fail_op.execute(context={})
+```[cite: 11, 12]
+
+---
+
+### `tests/integration/test_dag_dry_run.py`
+
+```python
+import pendulum
+from airflow.models import DagBag
+
+
+def test_daily_revenue_pipeline_dry_run():
+    dag_bag = DagBag(dag_folder="dags", include_examples=False)
+    dag = dag_bag.get_dag("daily_revenue_pipeline")
+    assert dag is not None
+
+    dag_run = dag.test(execution_date=pendulum.datetime(2026, 1, 2, tz="UTC"))
+    assert dag_run.state == "success"
+```[cite: 12]
+
+---
+
+### `Jenkinsfile`
+
+```groovy
+pipeline {
+    agent any
+
+    environment {
+        IMAGE_TAG = "airflow-data-platform:${env.BRANCH_NAME}-${env.BUILD_NUMBER}"
+    }
+
+    stages {
+        stage('Build Candidate Test Image') {
+            steps {
+                sh "docker build -t ${IMAGE_TAG} ."
+            }
+        }
+
+        stage('CI Case 1: Lint & Governance Gates') {
+            parallel {
+                stage('Ruff Code Linting') {
+                    steps {
+                        sh "docker run --rm ${IMAGE_TAG} ruff check dags include plugins tests"
+                    }
+                }
+                stage('DAG Integrity & Policy Rules') {
+                    steps {
+                        sh "docker run --rm ${IMAGE_TAG} pytest tests/dag_integrity -v"
+                    }
+                }
+            }
+        }
+
+        stage('CI Case 2: Unit & Dry-Run Testing') {
+            steps {
+                sh "docker run --rm ${IMAGE_TAG} pytest tests/unit -v"
+                sh """
+                    docker run --rm ${IMAGE_TAG} bash -c "
+                        airflow db migrate &&
+                        pytest tests/integration -v
+                    "
+                """
+            }
+        }
+
+        stage('Detect Deployment Mode (Two-Speed CD)') {
+            when {
+                anyOf {
+                    branch 'dev'
+                    branch 'main'
+                }
+            }
+            steps {
+                script {
+                    def changedFiles = sh(
+                        script: 'git diff --name-only HEAD~1 HEAD 2>/dev/null || echo ""',
+                        returnStdout: true
+                    ).trim()
+                    echo "Changed files:\n${changedFiles}"
+
+                    if (changedFiles =~ /^(?m)(Dockerfile|requirements\.txt|plugins\/)/) {
+                        env.DEPLOY_MODE = 'FULL_REBUILD'
+                    } else {
+                        env.DEPLOY_MODE = 'FAST_SYNC'
+                    }
+                    echo "Selected deployment path: ${env.DEPLOY_MODE}"
+                }
+            }
+        }
+
+        stage('Deploy to Dev Airflow (:8081)') {
+            when {
+                branch 'dev'
+            }
+            steps {
+                sh """
+                    chmod -R a+rX dags include
+                    CONTAINER_RUNNING=\$(docker ps -q -f name=^airflow-dev\$)
+                    if [ "\$DEPLOY_MODE" = "FAST_SYNC" ] && [ -n "\$CONTAINER_RUNNING" ]; then
+                        echo "Fast-syncing DAGs and SQL/utils to running Dev Airflow..."
+                        docker cp ./dags/. airflow-dev:/opt/airflow/dags/
+                        docker cp ./include/. airflow-dev:/opt/airflow/include/
+                    else
+                        echo "Performing full container rollout for Dev Airflow..."
+                        docker rm -f airflow-dev || true
+                        docker run -d \\
+                            --name airflow-dev \\
+                            --env-file config/dev.env \\
+                            -v airflow-dev-data:/opt/airflow/data \\
+                            -p 8081:8080 \\
+                            ${IMAGE_TAG} \\
+                            bash -c "airflow db migrate && (airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com || true) && airflow standalone"
+                    fi
+                """
+            }
+        }
+
+        stage('Deploy to Prod Airflow (:8080)') {
+            when {
+                branch 'main'
+            }
+            steps {
+                input message: 'Approve release to Production Airflow?'
+                sh """
+                    chmod -R a+rX dags include
+                    CONTAINER_RUNNING=\$(docker ps -q -f name=^airflow-prod\$)
+                    if [ "\$DEPLOY_MODE" = "FAST_SYNC" ] && [ -n "\$CONTAINER_RUNNING" ]; then
+                        echo "Fast-syncing DAGs and SQL/utils to running Prod Airflow..."
+                        docker cp ./dags/. airflow-prod:/opt/airflow/dags/
+                        docker cp ./include/. airflow-prod:/opt/airflow/include/
+                    else
+                        echo "Performing full container rollout for Prod Airflow..."
+                        docker rm -f airflow-prod || true
+                        docker run -d \\
+                            --name airflow-prod \\
+                            --env-file config/prod.env \\
+                            -v airflow-prod-data:/opt/airflow/data \\
+                            -p 8080:8080 \\
+                            ${IMAGE_TAG} \\
+                            bash -c "airflow db migrate && (airflow users create --username admin --password admin --firstname Admin --lastname User --role Admin --email admin@example.com || true) && airflow standalone"
+                    fi
+                """
+            }
+        }
+    }
+
+    post {
+        always {
+            sh "docker image rm -f ${IMAGE_TAG} || true"
+        }
+    }
+}
+```[cite: 12, 13, 14, 15]
