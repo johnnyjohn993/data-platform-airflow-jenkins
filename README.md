@@ -162,22 +162,40 @@ The `Dockerfile` also sets:
 All tests run **inside the built Docker image** so CI uses the exact runtime
 it will deploy.
 
+These commands run **the exact same gates Jenkins runs, locally** — so you
+can verify a change in seconds without waiting for a full CI build. Each
+`docker run --rm` executes one gate inside the *same image* CI will test,
+so "works on my machine" really means "works in the pipeline image".
+
 ```bash
+# 1. Build the candidate image (tagged :local so it won't collide with
+#    Jenkins' dev-<build number> tags)
 docker build -t airflow-data-platform:local .
 
-# Lint
-docker run --rm airflow-data-platform:local ruff check dags include plugins tests
+# 2. Lint (CI Case 1) — style + static errors
+docker run --rm airflow-data-platform:local \
+  bash -c "ruff check dags include plugins tests"
 
-# DAG integrity + governance rules
-docker run --rm airflow-data-platform:local pytest tests/dag_integrity -v
+# 3. DAG integrity + governance rules (CI Case 1) — no import errors,
+#    and every DAG must satisfy catchup/owner/retries/tag policy
+docker run --rm airflow-data-platform:local \
+  bash -c "pytest tests/dag_integrity -v"
 
-# Unit tests
-docker run --rm airflow-data-platform:local pytest tests/unit -v
+# 4. Unit tests (CI Case 2) — transforms + RowCountCheckOperator
+docker run --rm airflow-data-platform:local \
+  bash -c "pytest tests/unit -v"
 
-# Integration dry run (needs an initialized Airflow DB)
+# 5. Integration dry run (CI Case 2) — executes the whole DAG end-to-end.
+#    `airflow db migrate` runs first because dag.test() needs an
+#    initialized Airflow metadata DB.
 docker run --rm airflow-data-platform:local bash -c \
   "airflow db migrate && pytest tests/integration -v"
 ```
+
+> **Why the `bash -c` wrapper?** The Airflow base image's entrypoint
+> rewrites any bare command (`ruff`, `pytest`, …) into `airflow <command>`,
+> which fails. Wrapping in `bash -c` runs the real binary — this is exactly
+> how the `Jenkinsfile` invokes them too.
 
 Test suites:
 
