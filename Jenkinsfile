@@ -16,12 +16,12 @@ pipeline {
             parallel {
                 stage('Ruff Code Linting') {
                     steps {
-                        sh "docker run --rm ${IMAGE_TAG} ruff check dags include plugins tests"
+                        sh "docker run --rm ${IMAGE_TAG} bash -c \"ruff check dags include plugins tests\""
                     }
                 }
                 stage('DAG Integrity & Policy Rules') {
                     steps {
-                        sh "docker run --rm ${IMAGE_TAG} pytest tests/dag_integrity -v"
+                        sh "docker run --rm ${IMAGE_TAG} bash -c \"pytest tests/dag_integrity -v\""
                     }
                 }
             }
@@ -29,7 +29,7 @@ pipeline {
 
         stage('CI Case 2: Unit & Dry-Run Testing') {
             steps {
-                sh "docker run --rm ${IMAGE_TAG} pytest tests/unit -v"
+                sh "docker run --rm ${IMAGE_TAG} bash -c \"pytest tests/unit -v\""
                 sh """
                     docker run --rm ${IMAGE_TAG} bash -c "
                         airflow db migrate &&

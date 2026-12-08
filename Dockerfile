@@ -9,7 +9,7 @@ USER root
 RUN mkdir -p /opt/airflow/data && chown -R airflow:0 /opt/airflow/data
 
 COPY requirements.txt /requirements.txt
-RUN pip install --no-cache-dir -r /requirements.txt
+RUN python -m pip install --no-cache-dir -r /requirements.txt
 
 COPY --chown=airflow:0 dags /opt/airflow/dags
 COPY --chown=airflow:0 include /opt/airflow/include
